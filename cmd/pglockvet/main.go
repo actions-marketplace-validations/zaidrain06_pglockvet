@@ -19,7 +19,7 @@ import (
 	"github.com/zaidrain06/pglockvet/internal/report"
 )
 
-const version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,8 +51,8 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `pglockvet v%s — Catalog-Aware PostgreSQL Migration Lock Analyzer & Schema Health Auditor
 
 Usage:
-  pglockvet check    [--db URL | --catalog FILE] [--format text|json|sarif] [--fail-on high] <files-or-dirs...>
-  pglockvet audit    (--db URL | --catalog FILE) [--format text|json|sarif] [--min-unused-mb 16] [--fail-on high]
+  pglockvet check    [--db URL | --catalog FILE] [--format text|json|sarif|github] [--sarif-out FILE] [--fail-on high] <files-or-dirs...>
+  pglockvet audit    (--db URL | --catalog FILE) [--format text|json|sarif|github] [--sarif-out FILE] [--min-unused-mb 16] [--fail-on high]
   pglockvet snapshot --db URL --out catalog.json
   pglockvet version
 `, version)
@@ -79,7 +79,8 @@ func runCheck(args []string) int {
 	fsFlags := flag.NewFlagSet("check", flag.ContinueOnError)
 	dbURL := fsFlags.String("db", "", "Optional read-only PostgreSQL connection URL for live table-size calibration")
 	catFile := fsFlags.String("catalog", "", "Optional JSON catalog snapshot created by 'pglockvet snapshot'")
-	format := fsFlags.String("format", "text", "Output format: text | json | sarif")
+	format := fsFlags.String("format", "text", "Output format: text | json | sarif | github")
+	sarifOut := fsFlags.String("sarif-out", "", "Optional file path to also write SARIF 2.1.0 output")
 	failOn := fsFlags.String("fail-on", "high", "Exit with code 1 when a finding meets or exceeds severity (info|low|medium|high|critical)")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -124,6 +125,19 @@ func runCheck(args []string) int {
 		return 2
 	}
 
+	if *sarifOut != "" {
+		sf, err := os.Create(*sarifOut)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error creating SARIF file: %v\n", err)
+			return 2
+		}
+		defer sf.Close()
+		if err := report.Render(sf, "sarif", allFindings); err != nil {
+			fmt.Fprintf(os.Stderr, "error rendering SARIF report: %v\n", err)
+			return 2
+		}
+	}
+
 	for _, f := range allFindings {
 		if f.Severity.Rank() >= threshold.Rank() {
 			return 1
@@ -136,7 +150,8 @@ func runAudit(args []string) int {
 	fsFlags := flag.NewFlagSet("audit", flag.ContinueOnError)
 	dbURL := fsFlags.String("db", os.Getenv("DATABASE_URL"), "Read-only PostgreSQL connection URL (or $DATABASE_URL)")
 	catFile := fsFlags.String("catalog", "", "Path to JSON catalog snapshot")
-	format := fsFlags.String("format", "text", "Output format: text | json | sarif")
+	format := fsFlags.String("format", "text", "Output format: text | json | sarif | github")
+	sarifOut := fsFlags.String("sarif-out", "", "Optional file path to also write SARIF 2.1.0 output")
 	minUnusedMB := fsFlags.Int64("min-unused-mb", 16, "Minimum index size in MiB before flagging 0-scan indexes")
 	failOn := fsFlags.String("fail-on", "high", "Exit with code 1 when a finding meets or exceeds severity")
 
@@ -164,6 +179,19 @@ func runAudit(args []string) int {
 	if err := report.Render(os.Stdout, *format, findings); err != nil {
 		fmt.Fprintf(os.Stderr, "error rendering report: %v\n", err)
 		return 2
+	}
+
+	if *sarifOut != "" {
+		sf, err := os.Create(*sarifOut)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error creating SARIF file: %v\n", err)
+			return 2
+		}
+		defer sf.Close()
+		if err := report.Render(sf, "sarif", findings); err != nil {
+			fmt.Fprintf(os.Stderr, "error rendering SARIF report: %v\n", err)
+			return 2
+		}
 	}
 
 	for _, f := range findings {

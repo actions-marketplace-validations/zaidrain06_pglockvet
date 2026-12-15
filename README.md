@@ -1,6 +1,7 @@
 # pglockvet
 
 [![CI](https://github.com/zaidrain06/pglockvet/actions/workflows/ci.yml/badge.svg)](https://github.com/zaidrain06/pglockvet/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/zaidrain06/pglockvet)](https://github.com/zaidrain06/pglockvet/releases)
 [![Go Report Card](https://goreportcard.com/badge/github.com/zaidrain06/pglockvet)](https://goreportcard.com/report/github.com/zaidrain06/pglockvet)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -33,17 +34,56 @@ go build -o pglockvet ./cmd/pglockvet
 
 ## Quick Start
 
+### GitHub Action (PR Annotations & Code Scanning SARIF)
+
+Integrate `pglockvet` into your CI/CD pipeline to automatically annotate Pull Requests and upload security findings to GitHub Code Scanning.
+
+```yaml
+jobs:
+  pglockvet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pglockvet
+        uses: zaidrain06/pglockvet@v0.2.0
+        with:
+          # Path to your migration files
+          paths: ./migrations
+          # Optional: Path to catalog snapshot JSON
+          catalog: ./catalog.json
+          # Use 'github' format for PR annotations
+          format: github
+          # Severity level to fail on
+          fail-on: high
+          # Output file for the SARIF report
+          sarif-file: results.sarif
+      - name: Upload SARIF file
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: results.sarif
+```
+
+| Input | Description | Default |
+| :--- | :--- | :--- |
+| `paths` | Directory containing `.sql` migration files | `./migrations` |
+| `catalog` | Path to catalog snapshot JSON | `` |
+| `format` | Output format (`github`, `sarif`, `text`) | `github` |
+| `fail-on` | Severity level to fail on (`low`, `medium`, `high`, `critical`) | `high` |
+| `sarif-file` | Filename to write the SARIF report | `` |
+
+---
+
 ### 1. Vet SQL Migration Files (Offline or Catalog-Calibrated)
 
 ```bash
 # Pure static DDL lock analysis
-pglockvet check ./migrations
+pglockvet check --format text ./migrations
 
 # Calibrate severity against a zero-PII production catalog snapshot
 pglockvet check --catalog catalog.json --format text --fail-on high ./migrations
 
 # Emit GitHub Code Scanning SARIF 2.1.0 output
-pglockvet check --catalog catalog.json --format sarif ./migrations > results.sarif
+pglockvet check --catalog catalog.json --format sarif --sarif-out results.sarif ./migrations
 ```
 
 ### 2. Audit a Live PostgreSQL Schema (Read-Only)
@@ -57,6 +97,12 @@ pglockvet audit --db "postgres://readonly_user@db.internal:5432/app?sslmode=requ
 ```bash
 pglockvet snapshot --db "$READONLY_DATABASE_URL" --out catalog.json
 ```
+
+---
+
+## [Contributing](./CONTRIBUTING.md)
+
+We welcome contributions! Check out our [good first issue](https://github.com/zaidrain06/pglockvet/labels/good%20first%20issue) label to get started.
 
 ---
 
@@ -91,6 +137,10 @@ pglockvet snapshot --db "$READONLY_DATABASE_URL" --out catalog.json
 | **`CAT005`** | `HIGH` / `CRITICAL` | **32-Bit Sequence Exhaustion:** `int2`/`int4` (`serial`) sequences exceeding `70%` (`HIGH`) or `85%` (`CRITICAL`) of integer max capacity (`2,147,483,647`) |
 
 ---
+
+## Commercial Support & B2B PostgreSQL Engineering
+
+For enterprise-grade PostgreSQL performance tuning, custom migration auditing, and architectural reviews, visit [zaidrain06.github.io](https://zaidrain06.github.io).
 
 ## License
 

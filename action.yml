@@ -1,0 +1,125 @@
+name: 'pglockvet — PostgreSQL Migration Lock & Schema Auditor'
+description: 'Catalog-aware PostgreSQL migration lock analyzer and pg_catalog health auditor with PR annotations and SARIF 2.1.0.'
+author: 'Omer Said Yagmur (zaidrain06)'
+branding:
+  icon: 'database'
+  color: 'blue'
+
+inputs:
+  mode:
+    description: 'Operation mode: check, snapshot, or audit'
+    required: false
+    default: 'check'
+  paths:
+    description: 'Paths to migration files'
+    required: false
+    default: './migrations'
+  catalog:
+    description: 'Path to catalog snapshot JSON'
+    required: false
+    default: ''
+  database-url:
+    description: 'PostgreSQL connection string'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Severity level to fail on (low, medium, high, critical)'
+    required: false
+    default: 'high'
+  format:
+    description: 'Output format (github, sarif, text)'
+    required: false
+    default: 'github'
+  sarif-file:
+    description: 'Path to write SARIF output'
+    required: false
+    default: ''
+  min-unused-mb:
+    description: 'Minimum unused space in MB for health check'
+    required: false
+    default: '16'
+  version:
+    description: 'Binary version to download (vX.Y.Z or latest)'
+    required: false
+    default: 'v0.2.0'
+
+outputs:
+  exit-code:
+    description: 'Exit code of the pglockvet run'
+    value: ${{ steps.run.outputs.exit_code }}
+  sarif-file:
+    description: 'Path to the generated SARIF file'
+    value: ${{ steps.run.outputs.sarif_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install pglockvet
+      id: install
+      shell: bash
+      run: |
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+        esac
+        
+        VER="${{ inputs.version }}"
+        DL_VER="$VER"
+        if [ "$VER" = "latest" ]; then
+          DL_VER="latest"
+        fi
+
+        BIN_DIR="$RUNNER_TEMP/pglockvet-bin"
+        mkdir -p "$BIN_DIR"
+        
+        URL="https://github.com/zaidrain06/pglockvet/releases/download/${DL_VER}/pglockvet_${OS}_${ARCH}.tar.gz"
+        if [ "$DL_VER" = "latest" ]; then
+          URL="https://github.com/zaidrain06/pglockvet/releases/latest/download/pglockvet_${OS}_${ARCH}.tar.gz"
+        fi
+
+        echo "Attempting to download from $URL"
+        if curl -fsSL "$URL" -o "$BIN_DIR/pglockvet.tar.gz"; then
+          tar -xzf "$BIN_DIR/pglockvet.tar.gz" -C "$BIN_DIR"
+          rm "$BIN_DIR/pglockvet.tar.gz"
+        else
+          echo "Release asset not found, building from source..."
+          go build -o "$BIN_DIR/pglockvet" "${{ github.action_path }}/cmd/pglockvet"
+        fi
+        
+        echo "$BIN_DIR" >> $GITHUB_PATH
+
+    - name: Run pglockvet
+      id: run
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_CATALOG: ${{ inputs.catalog }}
+        INPUT_DB: ${{ inputs.database-url }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_MIN_UNUSED_MB: ${{ inputs.min-unused-mb }}
+      run: |
+        CMD_ARGS=("$INPUT_MODE")
+        [ -n "$INPUT_CATALOG" ] && CMD_ARGS+=("--catalog" "$INPUT_CATALOG")
+        [ -n "$INPUT_DB" ] && CMD_ARGS+=("--db" "$INPUT_DB")
+        [ -n "$INPUT_FAIL_ON" ] && CMD_ARGS+=("--fail-on" "$INPUT_FAIL_ON")
+        [ -n "$INPUT_FORMAT" ] && CMD_ARGS+=("--format" "$INPUT_FORMAT")
+        [ -n "$INPUT_SARIF_FILE" ] && CMD_ARGS+=("--sarif-out" "$INPUT_SARIF_FILE")
+        if [ "$INPUT_MODE" = "audit" ] && [ -n "$INPUT_MIN_UNUSED_MB" ]; then
+          CMD_ARGS+=("--min-unused-mb" "$INPUT_MIN_UNUSED_MB")
+        fi
+        if [ "$INPUT_MODE" = "check" ]; then
+          read -r -a TARGET_PATHS <<< "$INPUT_PATHS"
+          CMD_ARGS+=("${TARGET_PATHS[@]}")
+        fi
+        set +e
+        pglockvet "${CMD_ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=$INPUT_SARIF_FILE" >> "$GITHUB_OUTPUT"
+        exit $EXIT_CODE

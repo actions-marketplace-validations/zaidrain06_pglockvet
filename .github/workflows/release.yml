@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Test
+        run: go test -race ./...
+
+      - name: Build Binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+          STRIP_V_VERSION: ${{ github.ref_name }}
+        run: |
+          # Remove 'v' prefix for internal version string
+          STRIP_V_VERSION=${VERSION#v}
+          
+          PLATFORMS=("linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64" "windows/amd64")
+          
+          for PLAT in "${PLATFORMS[@]}"; do
+            OS=${PLAT%/*}
+            ARCH=${PLAT#*/}
+            
+            echo "Building $OS/$ARCH..."
+            
+            if [ "$OS" = "windows" ]; then
+              OUTPUT_NAME="pglockvet.exe"
+              ARCHIVE_EXT="zip"
+            else
+              OUTPUT_NAME="pglockvet"
+              ARCHIVE_EXT="tar.gz"
+            fi
+            
+            CGO_ENABLED=0 GOOS=$OS GOARCH=$ARCH go build \
+              -ldflags "-s -w -X main.version=${STRIP_V_VERSION}" \
+              -o "bin/${OUTPUT_NAME}_${OS}_${ARCH}" ./cmd/pglockvet
+            
+            mkdir -p "dist/${OS}_${ARCH}"
+            mv "bin/${OUTPUT_NAME}_${OS}_${ARCH}" "dist/${OS}_${ARCH}/${OUTPUT_NAME}"
+            cp LICENSE README.md "dist/${OS}_${ARCH}/"
+            
+            cd "dist/${OS}_${ARCH}"
+            if [ "$ARCHIVE_EXT" = "zip" ]; then
+              zip -r "../../pglockvet_${OS}_${ARCH}.zip" .
+            else
+              tar -czf "../../pglockvet_${OS}_${ARCH}.tar.gz" .
+            fi
+            cd ../../
+          done
+
+      - name: Generate Checksums
+        run: sha256sum pglockvet_*.tar.gz pglockvet_*.zip > SHA256SUMS
+
+      - name: Upload Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pglockvet_*.tar.gz
+            pglockvet_*.zip
+            SHA256SUMS
+          generate_release_notes: true

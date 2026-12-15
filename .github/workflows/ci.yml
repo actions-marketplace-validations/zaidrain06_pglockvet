@@ -55,3 +55,14 @@ jobs:
           ./pglockvet version
           ./pglockvet snapshot --db "postgres://postgres:password@127.0.0.1:5432/pglockvet_test?sslmode=disable" --out /tmp/catalog.json
           ./pglockvet audit --catalog /tmp/catalog.json --format sarif --fail-on critical || true
+
+      - name: Test CLI on clean SQL
+        run: |
+          echo "CREATE INDEX CONCURRENTLY idx_ok ON items (id);" > /tmp/clean.sql
+          ./pglockvet check --format github --sarif-out /tmp/ci.sarif /tmp/clean.sql
+
+      - name: Test Composite Action
+        uses: ./
+        with:
+          paths: /tmp/clean.sql
+          format: github
