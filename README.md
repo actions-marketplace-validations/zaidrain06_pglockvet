@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run pglockvet
-        uses: zaidrain06/pglockvet@v0.2.0
+        uses: zaidrain06/pglockvet@v0.3.0
         with:
           # Path to your migration files
           paths: ./migrations
@@ -100,6 +100,28 @@ pglockvet snapshot --db "$READONLY_DATABASE_URL" --out catalog.json
 
 ---
 
+## Migration Tool Layouts
+
+Only the forward (up) half of a migration is analyzed by default:
+
+| Tool | Handled |
+| :--- | :--- |
+| golang-migrate | `*.down.sql` files skipped |
+| goose | everything after `-- +goose Down` ignored |
+| dbmate | everything after `-- migrate:down` ignored |
+| Flyway | undo files `U<version>__*.sql` skipped |
+| Prisma / plain SQL | each `migration.sql` analyzed as is |
+
+Tables created by `CREATE TABLE` earlier in the same migration are treated as empty, so index, constraint and type changes on them are not reported. A foreign-key index created by any other migration in the scanned set counts for `PG008`.
+
+## Tested on Real Migration Sets
+
+Run against the SQL migrations of Mattermost, Cal.com, supabase/postgres and Formbricks (about 1,500 files), `pglockvet check` reports 179, 58, 20 and 71 findings respectively. Sampled `PG001` (non-concurrent index builds) and `PG004` (column type rewrites) findings were real hazards on populated tables. Ruby/Python ORM migrations (Rails, Django, Alembic) are not parsed, only `.sql` files.
+
+Write-up: [I ran a Postgres lock linter over 1,479 migrations from four open-source projects](https://dev.to/zaidrain06/i-ran-a-postgres-lock-linter-over-1479-migrations-from-four-open-source-projects-2amm).
+
+---
+
 ## [Contributing](./CONTRIBUTING.md)
 
 We welcome contributions! Check out our [good first issue](https://github.com/zaidrain06/pglockvet/labels/good%20first%20issue) label to get started.
@@ -114,13 +136,15 @@ We welcome contributions! Check out our [good first issue](https://github.com/za
 | :--- | :--- | :--- | :--- |
 | **`PG001`** | `CRITICAL` | `SHARE` / `ACCESS EXCLUSIVE` | `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` |
 | **`PG002`** | `CRITICAL` | `RUNTIME_ERROR` | `CREATE/DROP INDEX CONCURRENTLY` or `VACUUM` inside an explicit `BEGIN...COMMIT` block |
-| **`PG003`** | `HIGH` | Lock-Queue Amplification | `ALTER TABLE` executed without an active `SET [LOCAL] lock_timeout` |
+| **`PG003`** | `MEDIUM` (`CRITICAL` on hot tables with a catalog) | Lock-Queue Amplification | `ALTER TABLE` executed without an active `SET [LOCAL] lock_timeout` |
 | **`PG004`** | `CRITICAL` | `ACCESS EXCLUSIVE` (Rewrite) | `ALTER COLUMN ... TYPE` full-table rewrite hazard |
 | **`PG005`** | `HIGH` | `SHARE ROW EXCLUSIVE` | `ADD CONSTRAINT ... FOREIGN KEY` or `CHECK` without `NOT VALID` |
 | **`PG006`** | `HIGH` | `ACCESS EXCLUSIVE` (Scan) | `SET NOT NULL` without a pre-validated `CHECK (col IS NOT NULL)` constraint |
 | **`PG007`** | `CRITICAL` | `ACCESS EXCLUSIVE` (Rewrite) | `ADD COLUMN ... DEFAULT <volatile>` bypassing PG 11+ fast metadata defaults |
 | **`PG008`** | `MEDIUM` | Cascading Lock Risk | Foreign key added without a supporting leading index in the migration or catalog |
 | **`PG009`** | `HIGH` | `ACCESS EXCLUSIVE` | `TRUNCATE` or explicit `LOCK TABLE` in application migrations |
+| **`PG010`** | `HIGH` | `SHARE UPDATE EXCLUSIVE` (scan) | `ATTACH PARTITION` of a child without a pre-validated `CHECK` constraint matching its bounds |
+| **`PG011`** | `HIGH` | `SHARE ROW EXCLUSIVE` | `CREATE TRIGGER` or `ALTER TABLE ... ENABLE/DISABLE TRIGGER` without an active `lock_timeout` |
 
 > **Catalog Calibration:** When `--db` or `--catalog` is supplied, hot tables (`>= 1M` live rows or `>= 512 MiB`) escalate `HIGH` lock hazards to `CRITICAL` with exact row/byte telemetry, while tiny lookup tables (`< 1,000` rows and `< 1 MiB`) calibrate scan-bound warnings (`PG003`, `PG005`, `PG006`) down to `INFO`.
 
@@ -135,6 +159,7 @@ We welcome contributions! Check out our [good first issue](https://github.com/za
 | **`CAT003`** | `MEDIUM` | **Redundant Left-Prefix Indexes:** Non-unique B-Tree indexes whose key prefix is strictly duplicated by a wider composite B-Tree index on the same table |
 | **`CAT004`** | `LOW` | **Unused Bloated Indexes:** Non-unique indexes with `idx_scan = 0` exceeding `--min-unused-mb` (default `16 MiB`) |
 | **`CAT005`** | `HIGH` / `CRITICAL` | **32-Bit Sequence Exhaustion:** `int2`/`int4` (`serial`) sequences exceeding `70%` (`HIGH`) or `85%` (`CRITICAL`) of integer max capacity (`2,147,483,647`) |
+| **`CAT006`** | `HIGH` / `MEDIUM` | **Mismatched FK Integer Widths:** a foreign key whose child column is narrower than the referenced column (`int4` -> `int8`, `HIGH`) or wider (`int8` -> `int4`, `MEDIUM`). Needs a snapshot or live DB with type metadata (v0.3.2+) |
 
 ---
 

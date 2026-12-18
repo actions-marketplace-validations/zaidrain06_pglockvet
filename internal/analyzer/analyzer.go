@@ -82,6 +82,12 @@ var volatileDefaultFuncs = []string{
 // CheckMigration analyzes a single SQL migration script, optionally calibrating lock hazards
 // against a live or snapshot PostgreSQL catalog.
 func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding {
+	if !IncludeDown {
+		if isDownMigration(filename) {
+			return nil
+		}
+		sqlText = stripDownSection(sqlText)
+	}
 	stmts := lexer.SplitStatements(sqlText)
 	var findings []Finding
 
@@ -91,6 +97,7 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 
 	indexedColsByTable := make(map[string][][]string)
 	validatedTables := make(map[string]bool)
+	newTables := make(map[string]bool)
 
 	for _, st := range stmts {
 		up := upperTokens(st.Tokens)
@@ -148,12 +155,20 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 			continue
 		}
 
+		if tbl, ok := parseCreateTableName(st.Tokens, up); ok {
+			newTables[tbl] = true
+			continue
+		}
+
 		hasLockTimeout := sessionLockTimeout || (inTx && txLockTimeout)
 
 		if isCreateIndex(up) || isDropIndex(up) {
 			hasConcurrently := containsWord(up, "CONCURRENTLY")
 			tbl, _, _ := parseCreateIndexTarget(st.Tokens, up)
 			if !hasConcurrently {
+				if isCreateIndex(up) && newTables[tbl] {
+					continue
+				}
 				lockMode := "SHARE"
 				action := "CREATE INDEX"
 				fix := "Use CREATE INDEX CONCURRENTLY outside a transaction block so writes are not blocked."
@@ -205,14 +220,52 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 			continue
 		}
 
+		if tbl, ok := parseCreateTriggerTable(st.Tokens, up); ok {
+			if !hasLockTimeout && !newTables[tbl] {
+				emit(st, Finding{
+					RuleID:      "PG011",
+					Severity:    SeverityHigh,
+					LockMode:    "SHARE ROW EXCLUSIVE",
+					Table:       tbl,
+					Message:     "CREATE TRIGGER acquires SHARE ROW EXCLUSIVE, blocking concurrent INSERT/UPDATE/DELETE, with no lock_timeout guard; waiting behind a long query queues all incoming writes.",
+					Remediation: "Run `SET LOCAL lock_timeout = '3s';` before CREATE TRIGGER inside the migration transaction and retry on failure.",
+				})
+			}
+			continue
+		}
+
 		if hasSeq(up, "ALTER", "TABLE") {
 			tbl := extractAlterTableName(st.Tokens, up)
+			isNew := newTables[tbl]
+			isTrigToggle := hasSeq(up, "DISABLE", "TRIGGER") || hasSeq(up, "ENABLE", "TRIGGER")
+
+			if isTrigToggle && !hasLockTimeout && !isNew {
+				emit(st, Finding{
+					RuleID:      "PG011",
+					Severity:    SeverityHigh,
+					LockMode:    "SHARE ROW EXCLUSIVE",
+					Table:       tbl,
+					Message:     "ALTER TABLE ... ENABLE/DISABLE TRIGGER takes a SHARE ROW EXCLUSIVE lock with no lock_timeout guard, blocking concurrent writes.",
+					Remediation: "Run `SET LOCAL lock_timeout = '3s';` first, and avoid toggling triggers on hot tables during peak traffic.",
+				})
+			}
+
+			if idx := attachPartitionChild(st.Tokens, up); idx != "" && !newTables[idx] && !validatedTables[idx] {
+				emit(st, Finding{
+					RuleID:      "PG010",
+					Severity:    SeverityHigh,
+					LockMode:    "SHARE UPDATE EXCLUSIVE (partition full scan)",
+					Table:       idx,
+					Message:     "ATTACH PARTITION scans the whole child table to verify its bounds unless it already has a validated CHECK constraint proving them.",
+					Remediation: "Add `CHECK (...) NOT VALID` matching the partition bounds to the child, run `VALIDATE CONSTRAINT`, then ATTACH PARTITION and drop the redundant CHECK.",
+				})
+			}
 
 			isValidateOnly := containsWord(up, "VALIDATE") && containsWord(up, "CONSTRAINT")
-			if !hasLockTimeout && !isValidateOnly {
+			if !hasLockTimeout && !isValidateOnly && !isNew && !isTrigToggle {
 				emit(st, Finding{
 					RuleID:      "PG003",
-					Severity:    SeverityHigh,
+					Severity:    SeverityMedium,
 					LockMode:    "ACCESS EXCLUSIVE (queue amplification)",
 					Table:       tbl,
 					Message:     "ALTER TABLE executed without an active lock_timeout; a blocked DDL lock queues all subsequent SELECTs on the table.",
@@ -220,7 +273,7 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 				})
 			}
 
-			if containsAlterColumnType(up) {
+			if !isNew && containsAlterColumnType(up) {
 				emit(st, Finding{
 					RuleID:      "PG004",
 					Severity:    SeverityCritical,
@@ -231,7 +284,7 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 				})
 			}
 
-			if containsWord(up, "ADD") && containsWord(up, "CONSTRAINT") &&
+			if !isNew && containsWord(up, "ADD") && containsWord(up, "CONSTRAINT") &&
 				(hasSeq(up, "FOREIGN", "KEY") || containsWord(up, "CHECK")) &&
 				!hasSeq(up, "NOT", "VALID") {
 				emit(st, Finding{
@@ -244,7 +297,7 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 				})
 			}
 
-			if hasSeq(up, "SET", "NOT", "NULL") && !validatedTables[tbl] {
+			if !isNew && hasSeq(up, "SET", "NOT", "NULL") && !validatedTables[tbl] {
 				emit(st, Finding{
 					RuleID:      "PG006",
 					Severity:    SeverityHigh,
@@ -272,7 +325,7 @@ func CheckMigration(filename, sqlText string, snap *catalog.Snapshot) []Finding 
 			}
 
 			if fkCols := extractAlterForeignKeyCols(st.Tokens, up); len(fkCols) > 0 && tbl != "" {
-				if !hasSupportingIndex(tbl, fkCols, indexedColsByTable[tbl], snap) {
+				if !hasSupportingIndex(tbl, fkCols, append(append([][]string{}, indexedColsByTable[tbl]...), GlobalIndexes[tbl]...), snap) {
 					emit(st, Finding{
 						RuleID:      "PG008",
 						Severity:    SeverityMedium,
@@ -331,6 +384,34 @@ func AuditCatalog(snap *catalog.Snapshot, minUnusedMB int64) []Finding {
 				Message:     fmt.Sprintf("Foreign key %q on (%s) -> %s.%s lacks a covering leading index, causing full scans on parent row updates/deletes.", fk.Name, strings.Join(fk.Columns, ", "), fk.RefSchema, fk.RefTable),
 				Remediation: fmt.Sprintf("CREATE INDEX CONCURRENTLY %s ON %s.%s (%s);", idxName, fk.Schema, fk.Table, strings.Join(fk.Columns, ", ")),
 			})
+		}
+	}
+
+	for _, fk := range snap.ForeignKeys {
+		n := len(fk.ColumnTypes)
+		if n == 0 || n != len(fk.RefColumnTypes) || n != len(fk.Columns) {
+			continue
+		}
+		for i := 0; i < n; i++ {
+			cw, rw := intWidth(fk.ColumnTypes[i]), intWidth(fk.RefColumnTypes[i])
+			if cw == 0 || rw == 0 || cw == rw {
+				continue
+			}
+			sev := SeverityMedium
+			msg := fmt.Sprintf("Foreign key %q column %s (%s) references a wider parent column %s.%s (%s); the child cannot store parent values above its range.", fk.Name, fk.Columns[i], fk.ColumnTypes[i], fk.RefSchema, fk.RefTable, fk.RefColumnTypes[i])
+			if cw < rw {
+				sev = SeverityHigh
+			} else {
+				msg = fmt.Sprintf("Foreign key %q column %s (%s) is wider than the referenced %s.%s column (%s); mixed integer widths add casts and can degrade join planning.", fk.Name, fk.Columns[i], fk.ColumnTypes[i], fk.RefSchema, fk.RefTable, fk.RefColumnTypes[i])
+			}
+			findings = append(findings, Finding{
+				RuleID:      "CAT006",
+				Severity:    sev,
+				Table:       fk.Schema + "." + fk.Table,
+				Message:     msg,
+				Remediation: fmt.Sprintf("Align the integer widths with an online expand-and-contract migration: ALTER the narrower column to match (%s).", fk.Columns[i]),
+			})
+			break
 		}
 	}
 
@@ -410,14 +491,14 @@ func calibrateWithCatalog(f Finding, snap *catalog.Snapshot) Finding {
 
 	if stats.LiveRows >= hotTableRowThreshold || stats.TotalBytes >= hotTableByteThreshold {
 		f.CatalogNote = fmt.Sprintf("Hot table in catalog: %d live rows, %.1f MiB", stats.LiveRows, float64(stats.TotalBytes)/(1024*1024))
-		if f.Severity == SeverityHigh {
+		if f.Severity == SeverityHigh || (f.RuleID == "PG003" && f.Severity == SeverityMedium) {
 			f.Severity = SeverityCritical
 		}
 		return f
 	}
 
 	if stats.LiveRows < tinyTableRowThreshold && stats.TotalBytes < tinyTableByteThreshold {
-		if f.RuleID == "PG003" || f.RuleID == "PG005" || f.RuleID == "PG006" {
+		if f.RuleID == "PG003" || f.RuleID == "PG005" || f.RuleID == "PG006" || f.RuleID == "PG010" || f.RuleID == "PG011" {
 			f.Severity = SeverityInfo
 			f.CatalogNote = fmt.Sprintf("Calibrated down via catalog: small table (%d live rows, %d KiB)", stats.LiveRows, stats.TotalBytes/1024)
 		} else {
@@ -613,4 +694,126 @@ func hasLeadingColumns(indexCols, prefixCols []string) bool {
 		}
 	}
 	return true
+}
+
+// IncludeDown makes CheckMigration analyze rollback (".down.sql") files too.
+// By default they are skipped: they are not applied by forward deploys.
+var IncludeDown = false
+
+func isDownMigration(name string) bool {
+	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.ToLower(name)
+	if strings.HasSuffix(name, ".down.sql") || name == "down.sql" {
+		return true
+	}
+	// Flyway undo migrations: U<version>__description.sql
+	return len(name) > 2 && name[0] == 'u' && name[1] >= '0' && name[1] <= '9' && strings.Contains(name, "__")
+}
+
+// parseCreateTableName returns the table created by a CREATE TABLE statement.
+// Tables created earlier in the same migration are empty and unused, so lock
+// hazards on them are not real.
+func parseCreateTableName(rawToks, up []string) (string, bool) {
+	if len(up) < 3 || up[0] != "CREATE" {
+		return "", false
+	}
+	i := 1
+	for i < len(up) && (up[i] == "TEMP" || up[i] == "TEMPORARY" || up[i] == "UNLOGGED" || up[i] == "GLOBAL" || up[i] == "LOCAL") {
+		i++
+	}
+	if i >= len(up) || up[i] != "TABLE" {
+		return "", false
+	}
+	i++
+	if i+2 < len(up) && up[i] == "IF" && up[i+1] == "NOT" && up[i+2] == "EXISTS" {
+		i += 3
+	}
+	if i >= len(rawToks) {
+		return "", false
+	}
+	sch, n := lexer.CleanIdentifier(rawToks[i])
+	return sch + "." + n, true
+}
+
+// GlobalIndexes holds indexes created by any migration in the scanned set, so a
+// foreign key whose index is added by a different migration file is not
+// reported by PG008. Populate it with RegisterIndexes before CheckMigration.
+var GlobalIndexes = map[string][][]string{}
+
+// RegisterIndexes records every CREATE INDEX target found in sqlText.
+func RegisterIndexes(sqlText string) {
+	for _, st := range lexer.SplitStatements(sqlText) {
+		up := upperTokens(st.Tokens)
+		if tbl, cols, ok := parseCreateIndexTarget(st.Tokens, up); ok {
+			GlobalIndexes[tbl] = append(GlobalIndexes[tbl], cols)
+		}
+	}
+}
+
+// stripDownSection cuts the rollback half of single-file migrations written for
+// goose ("-- +goose Down") or dbmate ("-- migrate:down"). The text before the
+// marker is preserved, so reported line numbers stay correct.
+func stripDownSection(sqlText string) string {
+	lines := strings.Split(sqlText, "\n")
+	for i, ln := range lines {
+		t := strings.ToLower(strings.Join(strings.Fields(ln), " "))
+		if strings.HasPrefix(t, "-- +goose down") || strings.HasPrefix(t, "-- migrate:down") {
+			return strings.Join(lines[:i], "\n")
+		}
+	}
+	return sqlText
+}
+
+// parseCreateTriggerTable returns the table of a CREATE [OR REPLACE] [CONSTRAINT] TRIGGER statement.
+func parseCreateTriggerTable(rawToks, up []string) (string, bool) {
+	if len(up) < 5 || up[0] != "CREATE" {
+		return "", false
+	}
+	isTrig := false
+	for i := 1; i < len(up) && i <= 4; i++ {
+		if up[i] == "TRIGGER" {
+			// CREATE EVENT TRIGGER is database-level and locks no table.
+			isTrig = up[i-1] != "EVENT"
+			break
+		}
+	}
+	if !isTrig {
+		return "", false
+	}
+	for i, t := range up {
+		if t == "ON" && i+1 < len(rawToks) {
+			sch, n := lexer.CleanIdentifier(rawToks[i+1])
+			return sch + "." + n, true
+		}
+	}
+	return "", false
+}
+
+// attachPartitionChild returns the child table of ALTER TABLE ... ATTACH PARTITION <child>.
+func attachPartitionChild(rawToks, up []string) string {
+	for i := 0; i+2 < len(up); i++ {
+		if up[i] == "ATTACH" && up[i+1] == "PARTITION" {
+			j := i + 2
+			if j < len(rawToks) {
+				sch, n := lexer.CleanIdentifier(rawToks[j])
+				return sch + "." + n
+			}
+		}
+	}
+	return ""
+}
+
+// intWidth returns the byte width of a PostgreSQL integer type name, or 0 if it is not one.
+func intWidth(typ string) int {
+	switch strings.ToLower(typ) {
+	case "int2":
+		return 2
+	case "int4":
+		return 4
+	case "int8":
+		return 8
+	}
+	return 0
 }
